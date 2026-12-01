@@ -77,10 +77,8 @@ Each processor gets a dedicated remote control with:
 ### 🔌 **Multi-Device Support**
 
 - **Multiple Processors** - Control unlimited Emotiva processors on your network
-- **Individual Configuration** - Each processor gets media player + remote control entity
-- **Auto-Discovery** - Automatic detection via UDP broadcast
-- **Manual Configuration** - Direct IP address entry as fallback
-- **Model Detection** - Automatic model identification (XMC-1, XMC-2, RMC-1, RMC-1L)
+- **Individual Configuration** - Each processor gets media player, remote control and status sensor entities
+- **Manual Configuration** - Direct IP address entry
 
 ### **Supported Models**
 
@@ -180,37 +178,17 @@ docker run -d --name=uc-intg-emotiva --network host -v </local/path>:/data -e UC
 
 1. After installation, go to **Settings** → **Integrations**
 2. The Emotiva integration should appear in **Available Integrations**
-3. Click **"Configure"** and select setup mode:
-
-#### **Auto-Discovery Mode (Recommended):**
-
-   **Discovery Phase:**
-   - Integration broadcasts UDP discovery request
-   - All Emotiva processors on network respond
-   - Review list of discovered processors
-   - Each shows: Name, Model, IP Address
-   
-   **Selection Phase:**
-   - Select which processors to add (checkboxes)
-   - Multiple processors supported
-   - Click **Complete Setup**
-
-#### **Manual Configuration Mode:**
-
-   **Manual Entry:**
-   - **IP Address**: Enter processor IP (e.g., 192.168.1.118)
+3. Click **"Configure"** and enter the processor details:
+   - **IP Address**: Processor IP (e.g., 192.168.1.118)
+   - **Name**: Optional display name
    - **Control Port**: Default 7002 (change only if customized)
    - **Notification Port**: Default 7003 (change only if customized)
-   - Click **Complete Setup**
-   
-   **Connection Test:**
-   - Integration verifies processor connectivity
-   - Model information retrieved automatically
-   - Setup fails if processor unreachable
+   - Click **Complete Setup**. Add further processors by running setup again and choosing **Add a new device**.
 
-4. Integration will create **TWO entities per processor**:
-   - **Media Player**: `media_player.emotiva_[ip]` - Full playback control
-   - **Remote Control**: `remote.emotiva_[ip]` - Remote functionality
+4. Integration will create these entities per processor:
+   - **Media Player**: `mp_emotiva_[ip]` - Full playback control
+   - **Remote Control**: `remote_emotiva_[ip]` - Remote functionality
+   - **Sensors**: `sensor.emotiva_[ip].*` - Audio Input, Audio Format, Video Input, Video Format
 
 ## Using the Integration
 

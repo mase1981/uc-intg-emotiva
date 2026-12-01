@@ -1,6 +1,6 @@
 {
   "driver_id": "emotiva",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "min_core_api": "1.0.0",
   "name": {
     "en": "Emotiva Processor"
@@ -21,77 +21,19 @@
     },
     "settings": [
       {
-        "id": "setup_mode",
+        "id": "info",
         "label": {
-          "en": "Setup Mode"
+          "en": "Setup information"
         },
         "field": {
-          "dropdown": {
-            "value": "discover",
-            "items": [
-              {
-                "id": "discover",
-                "label": {
-                  "en": "Auto-Discover Devices"
-                }
-              },
-              {
-                "id": "manual",
-                "label": {
-                  "en": "Manual Configuration"
-                }
-              }
-            ]
-          }
-        }
-      },
-      {
-        "id": "host",
-        "label": {
-          "en": "IP Address"
-        },
-        "description": {
-          "en": "IP address of your Emotiva processor (only used in manual mode)"
-        },
-        "field": {
-          "text": {
-            "value": "192.168.1.100"
-          }
-        }
-      },
-      {
-        "id": "control_port",
-        "label": {
-          "en": "Control Port"
-        },
-        "description": {
-          "en": "Control port (default: 7002)"
-        },
-        "field": {
-          "number": {
-            "value": 7002,
-            "min": 1,
-            "max": 65535
-          }
-        }
-      },
-      {
-        "id": "notify_port",
-        "label": {
-          "en": "Notification Port"
-        },
-        "description": {
-          "en": "Notification port (default: 7003)"
-        },
-        "field": {
-          "number": {
-            "value": 7003,
-            "min": 1,
-            "max": 65535
+          "label": {
+            "value": {
+              "en": "Enter the IP address of your Emotiva processor on the next screen."
+            }
           }
         }
       }
     ]
   },
-  "release_date": "2025-01-13"
+  "release_date": "2026-12-01"
 }

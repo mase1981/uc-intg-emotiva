@@ -8,13 +8,80 @@ Emotiva Device Client Implementation
 import asyncio
 import logging
 import socket
-import time
-from typing import Any, Callable, Dict, Optional, List
+from typing import Any, Callable, Dict, List, Optional
+
 from lxml import etree
 
 from uc_intg_emotiva.config import DeviceConfig
 
 _LOG = logging.getLogger(__name__)
+
+_LISTENER_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+class _ControlProtocol(asyncio.DatagramProtocol):
+    def error_received(self, exc: Exception) -> None:
+        _LOG.debug("UDP control error: %s", exc)
+
+
+class _SharedListener(asyncio.DatagramProtocol):
+    """One notification socket per port, shared by every processor using that port."""
+
+    instances: Dict[int, "_SharedListener"] = {}
+
+    def __init__(self, port: int):
+        self.port = port
+        self.transport: Optional[asyncio.DatagramTransport] = None
+        self.clients: List["EmotivaClient"] = []
+
+    @classmethod
+    async def attach(cls, port: int, client: "EmotivaClient") -> None:
+        loop = asyncio.get_running_loop()
+        lock = _LISTENER_LOCKS.setdefault(id(loop), asyncio.Lock())
+        async with lock:
+            listener = cls.instances.get(port)
+            if listener is None or listener.transport is None or listener.transport.is_closing():
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("", port))
+                    sock.setblocking(False)
+                except OSError:
+                    sock.close()
+                    raise
+                listener = cls(port)
+                listener.transport, _ = await loop.create_datagram_endpoint(lambda: listener, sock=sock)
+                cls.instances[port] = listener
+                _LOG.info("Notification listener bound to port %d", port)
+            if client not in listener.clients:
+                listener.clients.append(client)
+
+    @classmethod
+    def detach(cls, port: int, client: "EmotivaClient") -> None:
+        listener = cls.instances.get(port)
+        if listener is None:
+            return
+        if client in listener.clients:
+            listener.clients.remove(client)
+        if not listener.clients:
+            cls.instances.pop(port, None)
+            if listener.transport is not None:
+                listener.transport.close()
+            _LOG.info("Notification listener on port %d closed", port)
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        targets = self.clients
+        if len(targets) > 1:
+            matching = [c for c in targets if c.ip_address == addr[0]]
+            targets = matching or targets
+        for client in list(targets):
+            try:
+                client.handle_notification(data)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                _LOG.debug("Notification handling error: %s", err)
+
+    def error_received(self, exc: Exception) -> None:
+        _LOG.debug("Notification listener error: %s", exc)
 
 
 class EmotivaClient:
@@ -31,12 +98,13 @@ class EmotivaClient:
         self._name = device_config.name
         self._model = device_config.model
         
-        self._udp_stream = None
-        self._notify_socket = None
-        self._notify_task = None
+        self._control: Optional[asyncio.DatagramTransport] = None
+        self._io_lock = asyncio.Lock()
+        self._listening = False
         self._notify_callback: Optional[Callable] = None
         self._current_state: Dict[str, Any] = {}
-        self._running = False
+        self.last_rx = 0.0
+        self._rx_event = asyncio.Event()
         
         self._volume_max = 11
         self._volume_min = -80
@@ -45,8 +113,7 @@ class EmotivaClient:
         
         self._modes = self._get_sound_modes_for_model(self._model)
         self._sources = self._get_available_sources()
-        self._detected_sources: Dict[str, str] = {}
-        self._detected_modes: List[str] = []
+        self._detected_sources: Dict[str, str] = dict(getattr(device_config, "detected_sources", None) or {})
         self._trim_channels = self._get_trim_channels_for_model(self._model)
         
         self._notify_events = {
@@ -183,225 +250,85 @@ class EmotivaClient:
                 "back": "Back"
             }
 
-    @classmethod
-    async def discover(cls, timeout: int = 3) -> list:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        
-        try:
-            sock.bind(("", 0))
-        except Exception as e:
-            _LOG.error(f"Cannot create discovery socket: {e}")
-            return []
-        
-        sock.settimeout(0.5)
-        
-        req = cls.format_request("emotivaPing", {}, {"protocol": "3.0"})
-        
-        _LOG.debug("Sending discovery broadcast to port %d", cls.DISCOVER_REQ_PORT)
-        
-        try:
-            sock.sendto(req, ("<broadcast>", cls.DISCOVER_REQ_PORT))
-            sock.sendto(req, ("255.255.255.255", cls.DISCOVER_REQ_PORT))
-        except Exception as e:
-            _LOG.error(f"Failed to send discovery broadcast: {e}")
-            sock.close()
-            return []
-        
-        devices = []
-        start_time = time.time()
-        
-        while time.time() - start_time < timeout:
-            try:
-                resp_data, (ip, port) = sock.recvfrom(4096)
-                resp = cls._parse_response(resp_data)
-                _LOG.info(f"Discovery response from {ip}:{port}")
-                
-                device_exists = any(d[0] == ip for d in devices)
-                if not device_exists:
-                    devices.append((ip, resp))
-                    _LOG.debug(f"Added device at {ip}")
-            except socket.timeout:
-                continue
-            except Exception as e:
-                _LOG.debug(f"Discovery receive error: {e}")
-                continue
-        
-        sock.close()
-        _LOG.info(f"Discovery complete: found {len(devices)} device(s)")
-        
-        return devices
+    async def request_input_names(self) -> None:
+        await self.update_events([f"input_{i}" for i in range(1, 9)] + ["mode"])
 
-    async def detect_capabilities(self) -> Dict[str, Any]:
-        _LOG.info(f"Detecting capabilities for {self._name}")
-        
-        capabilities = {
-            "sources": {},
-            "modes": [],
-            "trims": list(self._trim_channels.keys()),
-            "has_tuner": False,
-            "max_inputs": 8,
-        }
-        
-        try:
-            for i in range(1, 9):
-                await self.update_events([f"input_{i}"])
-            
-            await self.update_events(["mode"])
-            
-            await asyncio.sleep(2.0)
-            
-            for i in range(1, 9):
-                input_key = f"input_{i}"
-                if input_key in self._current_state and self._current_state[input_key]:
-                    input_name = self._current_state[input_key]
-                    if input_name and input_name.strip():
-                        source_cmd = f"source_{i}"
-                        capabilities["sources"][source_cmd] = input_name
-                        self._detected_sources[source_cmd] = input_name
-                        _LOG.debug(f"Detected source: {source_cmd} = {input_name}")
-            
-            for mode_name, mode_data in self._modes.items():
-                if mode_data[2]:
-                    capabilities["modes"].append(mode_name)
-                    self._detected_modes.append(mode_name)
-                    _LOG.debug(f"Detected mode: {mode_name}")
-            
-            _LOG.info(f"Capability detection complete: {len(capabilities['sources'])} sources, {len(capabilities['modes'])} modes, {len(capabilities['trims'])} trims")
-            
-        except Exception as e:
-            _LOG.error(f"Error detecting capabilities: {e}")
-        
-        return capabilities
+    def clear_rx(self) -> None:
+        self._rx_event.clear()
 
-    async def test_connection(self) -> bool:
+    async def wait_for_rx(self, timeout: float) -> bool:
         try:
-            _LOG.info(f"Testing connection to {self._name} at {self._ip}")
-            await self.udp_connect()
-            
-            msg = self.format_request(
-                "emotivaUpdate",
-                [("power", {})],
-                {"protocol": "3.0"} if self._protocol_version == 3 else {}
-            )
-            
-            await self._udp_send(msg)
-            await asyncio.sleep(0.5)
-            
-            await self.udp_disconnect()
-            _LOG.info(f"Connection test successful for {self._name}")
+            await asyncio.wait_for(self._rx_event.wait(), timeout)
             return True
-        except Exception as e:
-            _LOG.error(f"Connection test failed for {self._name}: {e}")
+        except asyncio.TimeoutError:
             return False
 
-    async def udp_connect(self):
-        try:
-            import asyncio_datagram
-            self._udp_stream = await asyncio_datagram.connect((self._ip, self._control_port))
-            _LOG.debug(f"UDP control connection established to {self._ip}:{self._control_port}")
-        except Exception as e:
-            _LOG.error(f"Cannot connect UDP control socket: {e}")
-            raise
+    async def detect_sources(self, timeout: float = 2.0) -> Dict[str, str]:
+        """Open the client, read the input names and return the detected sources."""
+        await self.open()
+        self.clear_rx()
+        await self.subscribe_events()
+        await self.request_input_names()
+        if await self.wait_for_rx(timeout):
+            await asyncio.sleep(0.3)
+        return dict(self._detected_sources)
 
-    async def start_notification_listener(self):
-        try:
-            self._notify_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._notify_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._notify_socket.bind(("", self._notify_port))
-            self._notify_socket.setblocking(False)
-            
-            _LOG.info(f"Notification listener bound to port {self._notify_port}")
-            
-            self._running = True
-            self._notify_task = asyncio.create_task(self._notification_listener_loop())
-            
-        except Exception as e:
-            _LOG.error(f"Cannot start notification listener: {e}")
-            raise
+    async def open(self) -> None:
+        await self._ensure_control()
+        if not self._listening:
+            await _SharedListener.attach(self._notify_port, self)
+            self._listening = True
 
-    async def _notification_listener_loop(self):
-        _LOG.info(f"Notification listener started for {self._name}")
-        
-        while self._running:
+    async def _ensure_control(self) -> None:
+        async with self._io_lock:
+            if self._control is None or self._control.is_closing():
+                loop = asyncio.get_running_loop()
+                self._control, _ = await loop.create_datagram_endpoint(
+                    _ControlProtocol, remote_addr=(self._ip, self._control_port)
+                )
+                _LOG.debug("UDP control connection established to %s:%d", self._ip, self._control_port)
+
+    async def close(self) -> None:
+        if self._listening:
+            _SharedListener.detach(self._notify_port, self)
+            self._listening = False
+        async with self._io_lock:
+            if self._control is not None:
+                self._control.close()
+                self._control = None
+
+    async def _udp_send(self, req) -> bool:
+        for attempt in range(2):
             try:
-                loop = asyncio.get_event_loop()
-                data, addr = await loop.sock_recvfrom(self._notify_socket, 4096)
-                
-                if data:
-                    _LOG.debug(f"Received notification from {addr}: {len(data)} bytes")
-                    self.handle_notification(data)
-                    
-            except asyncio.CancelledError:
-                _LOG.info("Notification listener task cancelled")
-                break
-            except Exception as e:
-                if self._running:
-                    _LOG.debug(f"Notification listener error: {e}")
-                await asyncio.sleep(0.1)
-        
-        _LOG.info(f"Notification listener stopped for {self._name}")
-
-    async def stop_notification_listener(self):
-        self._running = False
-        
-        if self._notify_task:
-            self._notify_task.cancel()
-            try:
-                await self._notify_task
-            except asyncio.CancelledError:
-                pass
-            self._notify_task = None
-        
-        if self._notify_socket:
-            try:
-                self._notify_socket.close()
-            except Exception as e:
-                _LOG.debug(f"Error closing notification socket: {e}")
-            self._notify_socket = None
-
-    async def udp_disconnect(self):
-        try:
-            if self._udp_stream:
-                self._udp_stream.close()
-                self._udp_stream = None
-                _LOG.debug(f"UDP control connection closed for {self._ip}")
-        except Exception as e:
-            _LOG.error(f"Cannot disconnect UDP socket: {e}")
-
-    async def _udp_send(self, req):
-        try:
-            if self._udp_stream:
-                await self._udp_stream.send(req)
-        except Exception as e:
-            _LOG.error(f"Error sending UDP request: {e}")
-            try:
-                _LOG.debug("Reconnecting UDP stream...")
-                await self.udp_connect()
-                if self._udp_stream:
-                    await self._udp_stream.send(req)
-            except Exception as reconnect_error:
-                _LOG.error(f"Reconnection failed: {reconnect_error}")
+                await self._ensure_control()
+                self._control.sendto(req)
+                return True
+            except (OSError, AttributeError) as err:
+                _LOG.debug("UDP send failed (attempt %d): %s", attempt + 1, err)
+                async with self._io_lock:
+                    if self._control is not None:
+                        self._control.close()
+                        self._control = None
+        _LOG.error("Cannot send UDP request to %s:%d", self._ip, self._control_port)
+        return False
 
     async def subscribe_events(self):
-        _LOG.debug(f"Subscribing to events: {self._notify_events}")
+        _LOG.debug("Subscribing to events: %s", self._notify_events)
         msg = self.format_request(
             "emotivaSubscription",
             [(ev, None) for ev in self._notify_events],
             {"protocol": "3.0"} if self._protocol_version == 3.0 else {}
         )
-        await self._udp_send(msg)
+        return await self._udp_send(msg)
 
     async def unsubscribe_events(self):
-        _LOG.debug(f"Unsubscribing from events: {self._all_events}")
+        _LOG.debug("Unsubscribing from events: %s", self._all_events)
         msg = self.format_request(
             "emotivaUnsubscribe",
             [(ev, None) for ev in self._all_events],
             {"protocol": "3.0"} if self._protocol_version == 3.0 else {}
         )
-        await self._udp_send(msg)
-        await asyncio.sleep(0.5)
+        return await self._udp_send(msg)
 
     async def update_events(self, events):
         msg = self.format_request(
@@ -409,43 +336,45 @@ class EmotivaClient:
             [(ev, {}) for ev in events],
             {"protocol": "3.0"} if self._protocol_version == 3 else {}
         )
-        await self._udp_send(msg)
+        return await self._udp_send(msg)
 
-    async def send_command(self, command: str, value: str = "0"):
+    async def send_command(self, command: str, value: str = "0") -> bool:
         msg = self.format_request(
             "emotivaControl",
             [(command, {"value": str(value), "ack": "no"})],
             {"protocol": "3.0"} if self._protocol_version == 3 else {}
         )
-        await self._udp_send(msg)
+        return await self._udp_send(msg)
 
     async def power_on(self):
-        await self.send_command("power_on")
+        return await self.send_command("power_on")
 
     async def power_off(self):
-        await self.send_command("power_off")
+        return await self.send_command("power_off")
 
     async def power_toggle(self):
         if self.power:
-            await self.power_off()
-        else:
-            await self.power_on()
+            return await self.power_off()
+        return await self.power_on()
 
     async def volume_up(self):
-        await self.send_command("volume", "1")
+        return await self.send_command("volume", "1")
 
     async def volume_down(self):
-        await self.send_command("volume", "-1")
+        return await self.send_command("volume", "-1")
+
+    def percent_to_volume(self, percent: float) -> float:
+        return (percent / 100.0) * self._volume_range + self._volume_min
 
     async def set_volume(self, vol: float):
-        await self.send_command("set_volume", str(vol))
+        return await self.send_command("set_volume", str(vol))
 
     async def mute_toggle(self):
-        await self.send_command("mute")
+        return await self.send_command("mute")
 
     async def set_mute(self, enable: bool):
         mute_cmd = "mute_on" if enable else "mute_off"
-        await self.send_command(mute_cmd)
+        return await self.send_command(mute_cmd)
 
     async def set_source(self, source: str):
         source_key = None
@@ -455,65 +384,73 @@ class EmotivaClient:
                 break
         
         if source_key:
-            await self.send_command(source_key)
-        else:
-            _LOG.error(f"Source '{source}' not found")
+            return await self.send_command(source_key)
+        _LOG.error(f"Source '{source}' not found")
+        return False
 
     async def set_source_by_command(self, source_command: str):
-        await self.send_command(source_command)
+        return await self.send_command(source_command)
 
     async def set_mode(self, mode: str):
         if mode not in self._modes:
             _LOG.error(f"Mode '{mode}' not found")
-            return
+            return False
         
         mode_cmd = self._modes[mode][0]
         if not mode_cmd:
             _LOG.error(f"Mode '{mode}' has no command")
-            return
-        
-        await self.send_command(mode_cmd)
-        
-        if "Music" in mode or "music" in mode.lower():
+            return False
+
+        sent = await self.send_command(mode_cmd)
+
+        if "music" in mode.lower():
             await asyncio.sleep(0.25)
             await self.send_command("music")
-        elif "Movie" in mode or "Cinema" in mode or "cinema" in mode.lower():
+        elif "Movie" in mode or "cinema" in mode.lower():
             await asyncio.sleep(0.25)
             await self.send_command("movie")
+        return sent
 
     async def set_mode_by_command(self, mode_command: str):
-        await self.send_command(mode_command)
+        return await self.send_command(mode_command)
 
     async def trim_up(self, channel: str):
-        await self.send_command(channel, "1")
+        return await self.send_command(channel, "1")
 
     async def trim_down(self, channel: str):
-        await self.send_command(channel, "-1")
+        return await self.send_command(channel, "-1")
 
     async def set_trim(self, channel: str, value: float):
-        await self.send_command(f"set_{channel}", str(value))
+        return await self.send_command(f"set_{channel}", str(value))
 
     async def input_next(self):
-        await self.send_command("input_up")
+        return await self.send_command("input_up")
     
     async def input_previous(self):
-        await self.send_command("input_down")
+        return await self.send_command("input_down")
 
     def set_notify_callback(self, callback: Callable):
         self._notify_callback = callback
 
     def handle_notification(self, data: bytes):
-        decoded_data = data.decode("utf-8")
-        if "emotivaUnsubscribe" not in decoded_data:
-            resp = self._parse_response(data)
-            self._handle_status(resp)
-            
-            if self._notify_callback:
-                self._notify_callback()
+        decoded_data = data.decode("utf-8", errors="ignore")
+        if "emotivaUnsubscribe" in decoded_data:
+            return
+        resp = self._parse_response(data)
+        self._handle_status(resp)
+        self.last_rx = asyncio.get_running_loop().time()
+        self._rx_event.set()
+        if self._notify_callback:
+            self._notify_callback()
+
+    def clear_power(self):
+        self._current_state["power"] = None
 
     def _handle_status(self, resp):
         _LOG.debug("Handling status update")
         for elem in resp:
+            if not isinstance(elem.tag, str):
+                continue
             if elem.tag == "property":
                 elem.tag = elem.get("name")
             
@@ -540,7 +477,7 @@ class EmotivaClient:
             
             if val:
                 self._current_state[elem.tag] = val
-                _LOG.info(f"State updated: {elem.tag} = {val}")
+                _LOG.debug("State updated: %s = %s", elem.tag, val)
             
             if elem.tag.startswith("input_"):
                 num = elem.tag[6:]
@@ -555,7 +492,9 @@ class EmotivaClient:
             parser = etree.XMLParser(ns_clean=True, recover=True)
             root = etree.XML(data, parser)
         except etree.ParseError as e:
-            _LOG.error(f"XML parse error: {e}")
+            _LOG.debug("XML parse error: %s", e)
+            return etree.Element("empty")
+        if root is None:
             return etree.Element("empty")
         return root
 
@@ -591,14 +530,19 @@ class EmotivaClient:
 
     @property
     def volume(self):
-        if self._current_state.get("volume"):
-            return float(self._current_state["volume"].replace(" ", ""))
+        value = self._current_state.get("volume")
+        if value:
+            try:
+                return float(value.replace(" ", ""))
+            except ValueError:
+                return None
         return None
 
     @property
     def volume_level(self):
-        if self.volume is not None:
-            return (self.volume - self._volume_min) / self._volume_range
+        volume = self.volume
+        if volume is not None:
+            return max(0.0, min(1.0, (volume - self._volume_min) / self._volume_range))
         return None
 
     @property
@@ -631,7 +575,7 @@ class EmotivaClient:
 
     @property
     def detected_modes(self):
-        return self._detected_modes
+        return [mode for mode, data in self._modes.items() if data[2]]
 
     @property
     def trim_channels(self):
@@ -640,7 +584,3 @@ class EmotivaClient:
     @property
     def current_state(self):
         return self._current_state
-
-    async def close(self):
-        await self.stop_notification_listener()
-        await self.udp_disconnect()
